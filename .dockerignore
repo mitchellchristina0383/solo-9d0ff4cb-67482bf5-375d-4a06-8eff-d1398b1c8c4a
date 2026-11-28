@@ -1,0 +1,13 @@
+.git
+.gitignore
+.pytest_cache
+**/__pycache__
+*.pyc
+*.pyo
+.tmp
+.venv
+venv
+.pylibs
+node_modules
+*.log
+DELIVERY.md

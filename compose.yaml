@@ -1,0 +1,44 @@
+# ECMP 改表演练 —— Docker Compose 启动文件
+#
+# 启动并打开 Swagger：
+#   docker compose up --build
+#   浏览器访问 http://localhost:8000/docs
+#
+# 在容器内跑测试（含并发接入）：
+#   docker compose --profile test run --rm tests
+
+services:
+  ecmp-drill:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: runtime
+    image: ecmp-rehash-drill:1.0
+    container_name: ecmp-rehash-drill
+    ports:
+      - "8000:8000"
+    environment:
+      PYTHONUNBUFFERED: "1"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status == 200 else 1)"
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+    restart: "no"
+
+  tests:
+    profiles: ["test"]
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: test
+    image: ecmp-rehash-drill-test:1.0
+    container_name: ecmp-rehash-drill-tests
+    # 测试会在容器内自行启动 uvicorn 子进程并绑定 127.0.0.1 随机端口，
+    # 不需要映射宿主机端口。
+    command: ["python", "-m", "pytest", "-v"]
