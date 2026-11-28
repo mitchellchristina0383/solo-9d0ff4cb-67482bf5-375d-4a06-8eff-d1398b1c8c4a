@@ -21,6 +21,7 @@ from .ecmp import (
     Connection,
     ECMPError,
     SwitchState,
+    normalize_port,
 )
 from .models import ConnectionCreate, RebalanceRequest, ResetRequest
 
@@ -245,24 +246,49 @@ def get_table(request: Request) -> dict:
     }
 
 
-@router.get("/exceptions", tags=["table"], summary="列出当前所有例外连接")
-def list_exceptions(request: Request) -> dict:
+@router.get(
+    "/exceptions",
+    tags=["table"],
+    summary="当前例外连接；可按出口筛选并限制样本数",
+)
+def list_exceptions(
+    request: Request,
+    port: Optional[str] = Query(
+        default=None,
+        alias="port",
+        description=(
+            "端口筛选（0/1/2，也接受 p0、port-1、uplink-2）。"
+            "给出时统计固化在该口的活动连接数与其中的例外数，"
+            "并只返回该口的例外样本；省略则统计全部连接与全部例外。"
+        ),
+    ),
+    limit: Optional[int] = Query(
+        default=None,
+        alias="limit",
+        ge=0,
+        description=(
+            "样本上限：按接入先后从最早的例外开始，最多返回这么多条。"
+            "省略时返回全部例外。"
+        ),
+    ),
+) -> dict:
     state: SwitchState = request.app.state.switch
-    table = state.current_table()
-    items = []
-    for conn in state.list_connections():
-        current_port = int(table[conn.bucket])
-        if conn.egress_port != current_port:
-            items.append(
-                {
-                    "connection_id": conn.connection_id,
-                    "bucket": conn.bucket,
-                    "egress_port": conn.egress_port,
-                    "pinned_egress": conn.egress_port,
-                    "table_port": current_port,
-                }
-            )
-    return {"count": len(items), "exceptions": items}
+
+    port_id = normalize_port(port) if port is not None else None
+    limit_value = int(limit) if limit is not None else None
+
+    # 计数读计数矩阵、样本按接入顺序多路归并，均在同一把锁内完成，
+    # 因此两个计数与样本必然取自同一时点。
+    summary = state.exception_summary(port_id, limit_value)
+    summary["count"] = summary["returned"]
+
+    if port is None and limit is None:
+        # 保留无参数查询的原有返回契约：{count, exceptions}，明细字段不变。
+        return {
+            "count": summary["returned"],
+            "exceptions": summary["exceptions"],
+        }
+    return summary
 
 
 # --------------------------------------------------------------------------- #

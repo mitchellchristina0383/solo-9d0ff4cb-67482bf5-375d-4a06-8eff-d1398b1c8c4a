@@ -138,7 +138,7 @@ curl -X POST "http://localhost:8000/rebalance?strict=true" \
 | `GET /table` | 在用桶表与各口桶数、当前例外数 |
 | `POST /rebalance` | 求最少例外分配并按上限决定启用/保留 |
 | `POST /rehash`、`POST /change-table`、`POST /table/rebalance` | 改表别名 |
-| `GET /exceptions` | 当前例外连接清单与条数 |
+| `GET /exceptions` | 当前例外连接清单与条数；`?port=` 查某上联口的口径计数，`?limit=` 限制最早接入的样本数 |
 | `GET /state` | 全量状态（桶表、连接、例外矩阵） |
 | `POST /reset` | 清空连接并恢复默认/指定桶表 |
 | `GET /health`、`GET /` | 健康检查 / 接口索引 |
@@ -152,7 +152,26 @@ curl localhost:8000/connections/C1001/egress
 
 curl -X POST localhost:8000/rebalance -H 'Content-Type: application/json' \
   -d '{"target_counts":[4,2,2],"exception_cap":0}'
+
+# 例外查询：看 port 0 上的活动连接总数、例外数，并取最早接入的 5 条例外
+curl 'localhost:8000/exceptions?port=0&limit=5'
+# 不带参数仍是原来的 {count, exceptions} 形态
+curl localhost:8000/exceptions
 ```
+
+`GET /exceptions` 的两个查询参数：
+
+- `port`：上联口编号（`0/1/2`，也接受 `p0`、`port-1`、`uplink-2`）。返回
+  `active_connections`（固化在该口的活动连接总数）与 `exception_count`
+  （其中与当前桶表端口不同的例外数），样本只来自该口；
+- `limit`：样本上限，按 **接入先后** 从最早接入的例外开始取，最多这么多条；
+  `limit=0` 只计数不取样。省略 `limit` 时返回该口径下全部例外。
+
+两者都可省略；全部省略时保持历史返回形态。计数读的是 `(桶, 固化出口)`
+计数矩阵，取样走按接入序号建的有序格子索引，读取量只随桶数与样本上限
+增长；接入/结束/改表/重置在同一把锁内同步维护该索引，维护量不随连接数
+增长。计数与样本在同一临界区内完成，故两项计数与样本取自同一时点；
+同号连接结束后重接会获得新的接入序号，按“新一次接入”排序。
 
 ---
 
@@ -165,6 +184,9 @@ curl -X POST localhost:8000/rebalance -H 'Content-Type: application/json' \
 - `tests/test_concurrency.py`：启动 **真实 uvicorn 子进程**，用多线程 +
   栅栏压测：256 条并发不同连接接入、32 并发同号竞争、并发结束同一连接、
   接入/结束喧嚣下连续 25 次改表的不变量、选表窗口翻转判定。
+- `tests/test_exception_query.py`：`GET /exceptions` 的端口口径计数、
+  样本上限与最早接入排序、同号重接排序、无参数历史形态、取样读取量与
+  结构维护量有界、并发喧嚣下的同一时点一致性。
 
 > 说明：并发栅栏的参与方数必须整除任务数（本仓库踩过 `Barrier(32)` 配 240
 > 个任务导致最后 16 个任务永久等待的测试自身缺陷，已修正为 256）。

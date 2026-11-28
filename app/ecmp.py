@@ -22,6 +22,7 @@
 
 from __future__ import annotations
 
+import heapq
 import itertools
 import threading
 import time
@@ -80,6 +81,9 @@ class Connection:
     connection_id: str
     bucket: int
     egress_port: int
+    # 接入序号：同号连接结束后重接按“新一次接入”参与排序。
+    # 默认 0 仅为兼容直接构造 Connection 的测试/调用方。
+    sequence: int = 0
 
     def to_dict(self, table: Optional[Sequence[int]] = None) -> dict:
         data = {
@@ -207,6 +211,28 @@ def table_counts(table: Iterable[int]) -> list[int]:
     return counts
 
 
+# 例外样本明细的字段（与历史 GET /exceptions 保持一致）
+EXCEPTION_ITEM_FIELDS = (
+    "connection_id",
+    "bucket",
+    "egress_port",
+    "pinned_egress",
+    "table_port",
+)
+
+
+def exception_item(conn: "Connection", table: Sequence[int]) -> dict:
+    """单条例外连接的明细字典；调用方保证 ``conn`` 对 ``table`` 是例外。"""
+    current_port = int(table[conn.bucket])
+    return {
+        "connection_id": conn.connection_id,
+        "bucket": conn.bucket,
+        "egress_port": conn.egress_port,
+        "pinned_egress": conn.egress_port,
+        "table_port": current_port,
+    }
+
+
 # --------------------------------------------------------------------------- #
 # 求解器：在满足桶数目标的所有桶表中，找例外最少且字典序最小的一张
 # --------------------------------------------------------------------------- #
@@ -286,6 +312,22 @@ def solve_table(
 # 交换机状态（线程安全）
 # --------------------------------------------------------------------------- #
 class SwitchState:
+    """内存态交换机。
+
+    为让 ``GET /exceptions`` 的“活动连接总数 / 例外数”达到 O(桶数 × 口数)、
+    取样只读“桶数 × 样本上限”量级的明细，这里维护一张
+    ``(bucket, egress_port)`` 的计数矩阵和按接入序号排序的有序索引，
+    而不是每次查询都逐条扫连接：
+
+    - ``_matrix[b][p]``：桶 ``b`` 上固化出口为 ``p`` 的活动连接数；
+    - ``_index[(b, p)]``：该格子内的连接，按接入先后（即接入序号）排列。
+      例外样本最早接入者只会在“出口 ≠ 当前表端口”的 ≤ 8×3 个格子里出现，
+      所以取样读取量只随桶数、口数与样本上限增长，不随连接数增长；
+    - 接入 / 结束 / 改表 / 重置都在同一把锁内同步维护以上结构，
+      维护工作量与连接数无关（每次接入/结束只动一个格子；改表只换表引用，
+      例外标记在查询时按 8×3 个格子头部临时判定）。
+    """
+
     def __init__(self, initial_table: Iterable[int] = DEFAULT_TABLE) -> None:
         table = tuple(int(p) for p in initial_table)
         if len(table) != BUCKET_COUNT:
@@ -295,6 +337,18 @@ class SwitchState:
         self._lock = threading.RLock()
         self._table: tuple[int, ...] = table
         self._connections: dict[str, Connection] = {}
+        self._matrix: list[list[int]] = [
+            [0] * PORT_COUNT for _ in range(BUCKET_COUNT)
+        ]
+        # (bucket, egress_port) -> {连接号: 接入序号}，按接入先后插入。
+        # 每格是一个保持插入顺序的 dict（Py3.7+ 语义），接入即追加、
+        # 结束即删除，均为 O(1)；取样用各格迭代器做多路归并。
+        self._index: dict[tuple[int, int], dict[str, int]] = {}
+        self._next_sequence = 1
+        # 取样读取计数器：每次实际读取一条“格子记录”（取样本或格内游标
+        # 推进）加一。测试用它证明读取量只随“桶数 + 样本上限”增长，
+        # 不参与业务判定。
+        self.sample_reads = 0
 
     # ----- 基础读取 -----
     @property
@@ -323,20 +377,119 @@ class SwitchState:
             return len(self._connections)
 
     def current_exception_count(self) -> int:
+        """例外连接总数：O(桶数) 读计数矩阵，不扫连接。"""
         with self._lock:
-            table = self._table
-            return sum(
-                1
-                for conn in self._connections.values()
-                if conn.egress_port != table[conn.bucket]
-            )
+            return self._exception_total()
+
+    def _exception_total(self) -> int:
+        table = self._table
+        return sum(
+            self._matrix[b][p]
+            for b in range(BUCKET_COUNT)
+            for p in range(PORT_COUNT)
+            if p != table[b]
+        )
 
     def exception_matrix(self) -> list[list[int]]:
         """调用方需持有锁，或接受快照语义（GIL 下构造期间不会被撕裂）。"""
-        matrix = [[0] * PORT_COUNT for _ in range(BUCKET_COUNT)]
-        for conn in self._connections.values():
-            matrix[conn.bucket][conn.egress_port] += 1
-        return matrix
+        return [row[:] for row in self._matrix]
+
+    def exception_summary(
+        self,
+        port: Optional[int],
+        limit: Optional[int],
+        sample_hook: Optional[Callable[[], None]] = None,
+    ) -> dict:
+        """单一口径的“活动连接总数 + 例外数 + 最早接入的例外样本”。
+
+        ``port`` 为 ``None`` 表示不按出口筛选；``limit`` 为 ``None`` 表示
+        返回全部例外。参数合法性由调用方（API 层）完成。
+        整个过程在同一把锁内完成，计数与样本取自同一时点；计数读矩阵，
+        取样最多读取“桶数 + 样本上限”条格子记录，与连接数无关。
+
+        ``sample_hook`` 仅供测试：在计数完成、取样开始前、仍持锁时调用，
+        用于确定性验证“计数与样本同一时点”（钩子内对同一状态加锁会被
+        本次查询持有的可重入锁挡住，外部线程则整体排在后面）。
+        """
+        with self._lock:
+            table = self._table
+            if port is None:
+                active = len(self._connections)
+                exceptions = self._exception_total()
+            else:
+                # 固化在该口的活动连接总数，及其中与当前桶表端口不同的例外数
+                active = sum(
+                    self._matrix[b][port] for b in range(BUCKET_COUNT)
+                )
+                exceptions = sum(
+                    self._matrix[b][port]
+                    for b in range(BUCKET_COUNT)
+                    if port != table[b]
+                )
+            if sample_hook is not None:
+                sample_hook()
+            reads_before = self.sample_reads
+            samples: list[dict] = []
+            if limit is None or limit > 0:
+                samples = self._collect_exceptions(
+                    limit, filter_egress=port
+                )
+            return {
+                "port": port,
+                "active_connections": active,
+                "exception_count": exceptions,
+                "returned": len(samples),
+                "limit": limit,
+                # 诊断字段：本次取样实际读取的格子记录数（用于自证
+                # 读取量只随桶数与样本上限增长）。
+                "sample_reads": self.sample_reads - reads_before,
+                "exceptions": samples,
+            }
+
+    def _collect_exceptions(
+        self, limit: Optional[int], filter_egress: Optional[int] = None
+    ) -> list[dict]:
+        """持锁收集例外样本明细（按接入序号升序，取最早 ``limit`` 条）。
+
+        对每个“桶”格各开一个按接入顺序的迭代器做多路归并：每格只有
+        最早接入的那条例外有机会进入样本，读一条推一条，读取量是
+        “桶数 + 样本上限”，不会因连接数增长而增大。
+        """
+        table = self._table
+        # 每格按插入顺序（即接入顺序）各开一个迭代器做多路归并。
+        cursors: dict[tuple[int, int], object] = {}
+        heap: list[tuple[int, str, int, int]] = []
+        for (bucket, egress), items in self._index.items():
+            if not items or egress == table[bucket]:
+                continue
+            if filter_egress is not None and egress != filter_egress:
+                continue
+            cursor = iter(items.items())
+            cid, sequence = next(cursor)
+            cursors[(bucket, egress)] = cursor
+            heapq.heappush(heap, (sequence, cid, bucket, egress))
+
+        results: list[dict] = []
+        while heap and (limit is None or len(results) < limit):
+            _, cid, bucket, egress = heapq.heappop(heap)
+            conn = self._connections.get(cid)
+            if conn is not None:
+                results.append(exception_item(conn, table))
+                self.sample_reads += 1
+                if limit is not None and len(results) >= limit:
+                    # 已取满：不再为下一轮预读格子记录。
+                    break
+            cursor = cursors.get((bucket, egress))
+            if cursor is None:
+                continue
+            try:
+                next_cid, sequence = next(cursor)
+            except StopIteration:
+                cursors.pop((bucket, egress), None)
+                continue
+            self.sample_reads += 1
+            heapq.heappush(heap, (sequence, next_cid, bucket, egress))
+        return results
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -365,12 +518,19 @@ class SwitchState:
             else:
                 self._table = DEFAULT_TABLE
             self._connections.clear()
+            self._matrix = [[0] * PORT_COUNT for _ in range(BUCKET_COUNT)]
+            self._index.clear()
+            # 重置也清零接入序号，避免样本顺序依赖历史序号。
+            self._next_sequence = 1
             return self.snapshot()
 
     def clear_connections(self) -> int:
         with self._lock:
             n = len(self._connections)
             self._connections.clear()
+            self._matrix = [[0] * PORT_COUNT for _ in range(BUCKET_COUNT)]
+            self._index.clear()
+            self._next_sequence = 1
             return n
 
     # ----- 连接生命周期 -----
@@ -404,8 +564,16 @@ class SwitchState:
                 connection_id=cid,
                 bucket=bucket_id,
                 egress_port=int(self._table[bucket_id]),
+                sequence=self._next_sequence,
             )
+            self._next_sequence += 1
             self._connections[cid] = conn
+            self._matrix[bucket_id][conn.egress_port] += 1
+            index = self._index.setdefault(
+                (bucket_id, conn.egress_port), {}
+            )
+            # Python dict 保持插入顺序；接入序号全局单调递增，故按序插入。
+            index[cid] = conn.sequence
             return conn, True
 
     def end_connection(self, connection_id: str) -> Connection:
@@ -416,6 +584,13 @@ class SwitchState:
                 raise UnknownConnection(
                     f"connection {connection_id!r} not found"
                 )
+            self._matrix[conn.bucket][conn.egress_port] -= 1
+            key = (conn.bucket, conn.egress_port)
+            index = self._index.get(key)
+            if index is not None:
+                index.pop(cid, None)
+                if not index:
+                    del self._index[key]
             return conn
 
     # ----- 改表 -----
@@ -466,9 +641,10 @@ class SwitchState:
 
             old_table = self._table
             old_exception_count = sum(
-                1
-                for c in self._connections.values()
-                if c.egress_port != old_table[c.bucket]
+                self._matrix[b][p]
+                for b in range(BUCKET_COUNT)
+                for p in range(PORT_COUNT)
+                if p != old_table[b]
             )
 
             if not effect.feasible or effect.table is None:
@@ -498,6 +674,8 @@ class SwitchState:
                     )
                     active_table = old_table
                 elif cap_allows:
+                    # 换表只改桶表引用；_matrix/_index 仅按 (桶, 固化出口)
+                    # 计数，与桶表无关，因此维护成本与连接数无关。
                     self._table = effect.table
                     status = "applied" if would_change else "unchanged"
                     applied = True

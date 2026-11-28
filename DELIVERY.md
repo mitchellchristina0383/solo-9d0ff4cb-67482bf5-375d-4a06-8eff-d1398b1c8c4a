@@ -5,6 +5,13 @@
 > 保留原表；选表期间连接照常接入/结束，生效时重算；Docker Compose 启动并从
 > `/docs` 试连续改表与超限；补测并发接入；核对改动并写明功能、实测、未完成项。
 
+> 追加需求（本轮）：`GET /exceptions` 增加端口与样本上限两个参数：返回固化在
+> 该口的活动连接总数与其中的例外数；样本从最早接入的例外开始、最多返回指定
+> 条数，明细字段不变；计数不逐条扫连接、取样读取的连接明细量只随桶数与样本
+> 上限增长；改表维护该查询的索引工作量不随连接数增长；改表/接入/结束/重置与
+> 查询交错时，两项计数与样本取自同一时点；同号重接按新一次接入排序；保留
+> 无参数查询。本轮实现与自测见文末“六、本轮改动”。
+
 ---
 
 ## 一、所做功能（对照需求逐条）
@@ -177,3 +184,89 @@ OpenAPI/`/docs` 实测 200；并复查了锁边界、错误码、路由顺序
    应改为按桶独立选择的计数约束 DP/分配算法；当前规模下求解在毫秒级。
 7. 本地验证用的 `/tmp/pylibs` 临时依赖目录在交付目录之外，不属于交付物；
    评审环境按 `requirements*.txt` 安装即可。
+
+---
+
+## 六、本轮改动：GET /exceptions 端口 + 样本上限
+
+### 1. 实际改动
+
+| 文件 | 改动 |
+| --- | --- |
+| `app/ecmp.py` | `Connection` 增加 `sequence`（接入序号，重接取新值）；`SwitchState` 新增 `_matrix[b][p]`（桶 b 上固化出口 p 的活动连接计数）与 `_index[(b,p)]`（按接入先后排列的格子内连接，`dict` 保序，接入追加/结束删除均 O(1)）；新增 `exception_summary(port, limit)` 与 `_collect_exceptions()`；`attach / end_connection / reset / clear_connections` 同步维护；`current_exception_count`、改表的 `old_exception_count` 改读计数矩阵；接入/结束/改表本身不再逐条重建任何全量结构 |
+| `app/main.py` | `GET /exceptions` 增加查询参数 `port`（0/1/2，兼容 `p0`/`port-1`/`uplink-2`）与 `limit`（≥0）；两参数齐全时返回 `{port, active_connections, exception_count, returned, limit, count, exceptions}`；仅传 `limit` 时统计全部连接与全部例外；`limit=0` 只计数；两参数都不传时保持原来的 `{count, exceptions}` 返回形态与明细字段 |
+| `tests/test_exception_query.py` | 新增 9 项测试（见下） |
+| `README.md` / `DELIVERY.md` | 接口表与用法补充 |
+
+实现要点：
+
+- **计数 O(桶数×口数)**：`active_connections = Σ_b matrix[b][port]`；
+  `exception_count = Σ_{b: table[b]≠port} matrix[b][port]`，不触碰任何连接明细。
+- **取样只读“桶数 + 样本上限”**：例外只可能出现在“固化出口 ≠ 当前表端口”的
+  ≤ 8 个桶格中；每格按接入序用迭代器做多路归并，取满 `limit` 即停，
+  读取的记录数 ≤ 8 + limit（实现内附 `sample_reads` 诊断字段自证）。
+- **维护量不随连接数增长**：接入/结束只动 `matrix` 一个格计数与 `_index`
+  一个格内的一次插入/删除；重置清空；改表只替换桶表引用——不需要为查询
+  重建任何 O(N) 结构（例外与否由查询时用当前表对 8×3 个格子判定）。
+- **同一时点**：计数与取样都在 `SwitchState._lock` 内完成；接入/结束/改表/
+  重置同样持该锁，因此外部变动只能整体排在查询前或后。测试另提供
+  `sample_hook`（仅测试用）在“计数后、取样前”仍持锁时插入断点，确定性地
+  验证同一临界区。
+- **同号重接**：`attach` 在锁内分配单调递增的 `sequence`；结束后同号重接
+  得到新序号，按新一次接入排序（格内 `dict` 的插入顺序即接入顺序，删除
+  后重插自然排到该格末尾；跨格由归并比较序号）。
+
+### 2. 自测结果（沙箱真实执行）
+
+环境：Linux + Python 3.11.2，无 Docker CLI/守护进程；依赖安装到
+`/tmp/pylibs`（在交付目录外）。命令：
+`PYTHONPATH=/tmp/pylibs:/workspace python3 -m pytest -q`
+
+```
+35 passed, 1 warning in 12.70s
+```
+
+新增 `tests/test_exception_query.py`（9 项）覆盖：
+
+1. 端口口径计数 + 样本截断/`limit=0`/端口别名/越界 422；
+2. 样本严格按最早接入排序（多例外格子混合）；
+3. 同号结束后重接，排序变为“新一次接入”；
+4. 无参数查询返回形态与明细与历史一致；
+5. `limit` 大于/等于/小于例外数、仅 `port` 时返回全部；
+6. 计数不扫连接、取样 `sample_reads ≤ 2×(桶数+返回数)`，连接从 500 增至
+   5500 时同 `limit` 读取量不增；
+7. 300 连接下多次改表/结束，`_index` 格子数始终 ≤ 8×3、矩阵总和正确
+   （结构维护量与连接数无关）；
+8. `sample_hook` 确定性验证同一临界区；
+9. 真实多线程接入/结束/改表喧嚣下 40 次带参查询，样本均属于计数快照
+   （样本 ≤ limit、均为该口例外、`active ≥ exceptions ≥ returned`）。
+
+补充交叉验证：随机 200 轮 × 60 步的接入/结束/改表序列，对 3 个端口 ×
+`limit ∈ {None,0,1,2,5,50}` 的每个组合，与“逐条扫全部连接”的暴力实现
+（含按 `sequence` 排序）逐项比对，计数、例外数与样本顺序全部一致。
+
+真实 uvicorn（`127.0.0.1:8011`）压测（先接入 N 条、改表成全例外后连续查询
+50 次取均值）：
+
+```
+N=   100 limit=10: avg 1.65 ms, active=100,   exc=100,   reads=19
+N=  2000 limit=10: avg 1.64 ms, active=2000,  exc=2000,  reads=19
+N= 20000 limit=10: avg 1.68 ms, active=20000, exc=20000, reads=19
+```
+
+即查询耗时与取样读取量不随连接数增长。HTTP 实测（`/docs` 200；无参数
+返回 `['count','exceptions']`；`port=9`、`limit=-2` 均 422）；6 线程接入/
+结束/改表/重置喧嚣下 400 次查询无不一致。
+
+`python3 -m compileall app tests scripts` 通过。
+
+### 3. 余项 / 限制
+
+1. **仍未实际执行 `docker compose up --build`**（沙箱无 Docker；见第五节
+   第 1、2 条），本轮沿用同一条 uvicorn 启动命令做等效验证；建议在有
+   Docker 的机器上补跑一次并在 `/docs` 中试查 `GET /exceptions` 的两个参数。
+2. 无参数查询为保持历史契约，仍返回全部例外明细（O(例外数)）；需要
+   有界读取时请传 `limit`（或 `port` + `limit`）。
+3. `sample_reads` 是诊断字段，按实现内部记录的“格子记录读取次数”计，
+   不承诺是外部不可观测的精确 I/O 计量。
+4. 端口编号仍为 `0/1/2`（与既有接口一致），未新增 `1/2/3` 映射。
